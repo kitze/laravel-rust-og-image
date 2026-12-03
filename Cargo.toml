@@ -1,0 +1,27 @@
+[package]
+name = "laravel-rust-og-image"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-og-image"
+readme = "README.md"
+description = "Pure-Rust dynamic OpenGraph PNG image generator (resvg + tiny-skia) and laravel::head SEO metadata helper for Laravel for Rust."
+keywords = ["laravel", "og-image", "opengraph", "svg", "seo"]
+categories = ["web-programming", "graphics", "multimedia::images"]
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+laravel-rust = { version = "0.1.6", default-features = false }
+resvg = "0.48"
+serde = "1"
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
