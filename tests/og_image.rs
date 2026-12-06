@@ -841,3 +841,83 @@ async fn applies_page_seo_without_fabricating_metadata_and_escapes_script_breako
 
     Ok(())
 }
+
+#[tokio::test]
+async fn hardening_blocks_deep_svg_webp_jpeg_bombs_nonregular_fonts_subpixel_scale_and_linear_wrap() {
+    let mut cfg = OgImageConfig::default();
+    cfg.load_system_fonts = false;
+    cfg.allow_data_uri_images = true;
+    cfg.max_data_uri_bytes = 4096;
+    let renderer = OgImageRenderer::new(cfg);
+
+    // 1. Deeply nested SVG (<g> x 1000) must return SvgParse error instead of stack-overflow aborting.
+    let mut deep_svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">"#);
+    for _ in 0..1000 {
+        deep_svg.push_str(r#"<g opacity="0.99">"#);
+    }
+    deep_svg.push_str(r##"<rect width="10" height="10" fill="#fff"/>"##);
+    for _ in 0..1000 {
+        deep_svg.push_str("</g>");
+    }
+    deep_svg.push_str("</svg>");
+    assert!(matches!(
+        renderer.render_svg_to_png(&deep_svg, 200, 200).await,
+        Err(OgImageError::SvgParse(_))
+    ));
+
+    // 2. 26-byte 16384x16384 WebP VP8L bomb & oversized JPEG SOF0 data URIs must be blocked before decode.
+    let webp_bomb_b64 = STANDARD.encode(b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f\xff\xff\xff\x0f\0");
+    let webp_bomb_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><image href="data:image/webp;base64,{webp_bomb_b64}" width="200" height="200"/></svg>"#
+    );
+    assert!(matches!(
+        renderer.render_svg_to_png(&webp_bomb_svg, 200, 200).await,
+        Err(OgImageError::ExternalResourceBlocked(_))
+    ));
+
+    let mut jpeg_bomb = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+    jpeg_bomb.extend_from_slice(&10000_u16.to_be_bytes());
+    jpeg_bomb.extend_from_slice(&10000_u16.to_be_bytes());
+    jpeg_bomb.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+    let jpeg_bomb_b64 = STANDARD.encode(&jpeg_bomb);
+    let jpeg_bomb_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><image href="data:image/jpeg;base64,{jpeg_bomb_b64}" width="200" height="200"/></svg>"#
+    );
+    assert!(matches!(
+        renderer.render_svg_to_png(&jpeg_bomb_svg, 200, 200).await,
+        Err(OgImageError::ExternalResourceBlocked(_))
+    ));
+
+    // 3. Non-regular font file (/dev/zero) must fail immediately rather than reading unboundedly.
+    #[cfg(unix)]
+    {
+        if Path::new("/dev/zero").exists() {
+            assert!(matches!(
+                renderer.register_font_file("/dev/zero"),
+                Err(OgImageError::FontLoad(_))
+            ));
+        }
+    }
+
+    // 4. Subpixel SVG viewport (0.5x0.5) scales accurately to fill the full 200x200 target canvas.
+    let subpixel_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="0.5" height="0.5" viewBox="0 0 1 1"><rect width="1" height="1" fill="#ff0000"/></svg>"##;
+    let png = renderer
+        .render_svg_to_png(subpixel_svg, 200, 200)
+        .await
+        .expect("renders subpixel viewport SVG");
+    let pixmap = Pixmap::decode_png(&png).expect("valid PNG");
+    let px = pixmap.pixel(150, 150).expect("pixel in bottom-right quadrant");
+    assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (255, 0, 0, 255));
+
+    // 5. Long unbroken token wraps in linear time (would hang if quadratic).
+    let long_token = "a".repeat(200_000);
+    let start = std::time::Instant::now();
+    let lines = wrap_text(&long_token, 4.0, 50_000);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "wrap_text took {:?} on 200k unbroken token",
+        start.elapsed()
+    );
+    assert_eq!(lines.len(), 40_000);
+}

@@ -351,10 +351,31 @@ fn truncate_to_units(text: &str, max_units: f32) -> String {
     out
 }
 
+/// Measures `word` incrementally until either the entire word fits within `budget` (returning
+/// `(word.len(), total_width, false)`) or adding the next character would exceed `budget`
+/// (returning `(split_byte, width_so_far, true)` without scanning the remainder of `word`).
+fn measure_prefix_within_budget(word: &str, existing_w: f32, max_units: f32) -> (usize, f32, bool) {
+    let mut split_byte = 0;
+    let mut acc = 0.0_f32;
+    for (b_idx, ch) in word.char_indices() {
+        let w = char_width_units(ch);
+        if existing_w + acc + w > max_units {
+            if b_idx == 0 && existing_w == 0.0 {
+                // Always make forward progress of at least one character on an empty line.
+                return (ch.len_utf8(), w, ch.len_utf8() < word.len());
+            }
+            return (split_byte, acc, true);
+        }
+        acc += w;
+        split_byte = b_idx + ch.len_utf8();
+    }
+    (word.len(), acc, false)
+}
+
 /// Character-safe word wrapper with visual-width budget and ellipsis truncation on the final line.
 ///
-/// Streams words lazily and bounds internal `Vec` preallocation so large `max_lines` values
-/// cannot trigger excessive upfront allocation.
+/// Streams words lazily in linear time and bounds internal `Vec` preallocation so long unbroken
+/// tokens or large `max_lines` values cannot trigger quadratic work or excessive upfront allocation.
 #[must_use]
 pub fn wrap_text(input: &str, max_units: f32, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
@@ -375,31 +396,18 @@ pub fn wrap_text(input: &str, max_units: f32, max_lines: usize) -> Vec<String> {
     let mut truncated = false;
 
     while let Some(word) = pending.take().or_else(|| words.next()) {
-        let word_w = str_width_units(word);
-
         if current.is_empty() {
-            if word_w <= max_units {
+            let (split_byte, chunk_w, exceeded) =
+                measure_prefix_within_budget(word, 0.0, max_units);
+            if !exceeded {
                 current.push_str(word);
-                current_w = word_w;
+                current_w = chunk_w;
             } else {
-                // Single token exceeds line width: split safely along char boundaries.
+                // Single token exceeds line width: split safely along char boundaries in O(chunk).
                 if lines.len() + 1 == max_lines {
                     lines.push(truncate_to_units(word, max_units));
                     truncated = false; // already ellipsized
                     break;
-                }
-                let mut split_byte = 0;
-                let mut acc = 0.0_f32;
-                for (b_idx, ch) in word.char_indices() {
-                    let w = char_width_units(ch);
-                    if acc + w > max_units && b_idx > 0 {
-                        break;
-                    }
-                    acc += w;
-                    split_byte = b_idx + ch.len_utf8();
-                }
-                if split_byte == 0 {
-                    split_byte = word.chars().next().map_or(0, char::len_utf8);
                 }
                 let (head, tail) = word.split_at(split_byte);
                 lines.push(head.to_owned());
@@ -407,17 +415,21 @@ pub fn wrap_text(input: &str, max_units: f32, max_lines: usize) -> Vec<String> {
                     pending = Some(tail);
                 }
             }
-        } else if current_w + space_w + word_w <= max_units {
-            current.push(' ');
-            current.push_str(word);
-            current_w += space_w + word_w;
-        } else if lines.len() + 1 == max_lines {
-            truncated = true;
-            break;
         } else {
-            lines.push(std::mem::take(&mut current));
-            current_w = 0.0;
-            pending = Some(word);
+            let (_, word_w, exceeded) =
+                measure_prefix_within_budget(word, current_w + space_w, max_units);
+            if !exceeded {
+                current.push(' ');
+                current.push_str(word);
+                current_w += space_w + word_w;
+            } else if lines.len() + 1 == max_lines {
+                truncated = true;
+                break;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current_w = 0.0;
+                pending = Some(word);
+            }
         }
     }
 

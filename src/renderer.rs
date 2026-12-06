@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,6 +24,7 @@ const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_PNG_BASE64_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SVG_ELEMENTS: usize = 10_000;
+const MAX_SVG_DEPTH: usize = 64;
 const MAX_EMBEDDED_IMAGE_PIXELS: u64 = 4096 * 4096;
 
 type SingleFlightResult = Result<RenderedOgImage, OgImageError>;
@@ -35,15 +37,50 @@ pub fn compute_png_etag(png: &[u8]) -> String {
     format!("\"{}\"", hex::encode(&digest[..16]))
 }
 
-/// Validates that a byte slice starts with a well-formed PNG signature and `IHDR` header matching
-/// the expected dimensions.
+/// Validates that a byte slice is a structurally complete PNG (`PNG_MAGIC`, valid `IHDR` with
+/// expected dimensions, well-formed chunk framing, at least one `IDAT` chunk, and terminating
+/// `IEND` chunk at EOF).
 fn is_valid_png_with_dimensions(png: &[u8], expected_width: u32, expected_height: u32) -> bool {
-    if png.len() < 24 || &png[..8] != PNG_MAGIC || &png[12..16] != b"IHDR" {
+    // Minimum valid PNG: 8-byte magic + 25-byte IHDR + 12-byte IDAT + 12-byte IEND.
+    if png.len() < 57 || &png[..8] != PNG_MAGIC {
+        return false;
+    }
+
+    let ihdr_len = u32::from_be_bytes([png[8], png[9], png[10], png[11]]);
+    if ihdr_len != 13 || &png[12..16] != b"IHDR" {
         return false;
     }
     let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
     let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    width == expected_width && height == expected_height
+    if width != expected_width || height != expected_height {
+        return false;
+    }
+
+    let mut pos = 8 + 12 + 13; // right after IHDR chunk (len + type + 13B data + 4B CRC)
+    let mut saw_idat = false;
+    while pos + 12 <= png.len() {
+        let chunk_len =
+            u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let chunk_type = &png[pos + 4..pos + 8];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        let Some(next_pos) = pos.checked_add(12).and_then(|p| p.checked_add(chunk_len)) else {
+            return false;
+        };
+        if next_pos > png.len() {
+            return false;
+        }
+
+        if chunk_type == b"IDAT" {
+            saw_idat = true;
+        } else if chunk_type == b"IEND" {
+            return chunk_len == 0 && saw_idat && next_pos == png.len();
+        }
+        pos = next_pos;
+    }
+
+    false
 }
 
 /// Result of rendering an OpenGraph card or SVG document to PNG.
@@ -711,10 +748,23 @@ fn validate_font_slice(bytes: &[u8]) -> Result<(), OgImageError> {
 }
 
 fn read_bounded_font_file(path: &Path) -> Result<Vec<u8>, OgImageError> {
-    let meta = std::fs::metadata(path).map_err(|err| {
+    let file = std::fs::File::open(path).map_err(|err| {
+        tracing::error!(font_path = %path.display(), error = %err, "Failed to open font file");
+        OgImageError::FontLoad("could not read configured font file".to_owned())
+    })?;
+    let meta = file.metadata().map_err(|err| {
         tracing::error!(font_path = %path.display(), error = %err, "Failed to stat font file");
         OgImageError::FontLoad("could not read configured font file".to_owned())
     })?;
+    if !meta.is_file() {
+        tracing::error!(
+            font_path = %path.display(),
+            "Configured font path is not a regular file"
+        );
+        return Err(OgImageError::FontLoad(
+            "configured font path must be a regular file".to_owned(),
+        ));
+    }
     if meta.len() > MAX_FONT_BYTES as u64 {
         tracing::error!(
             font_path = %path.display(),
@@ -725,10 +775,24 @@ fn read_bounded_font_file(path: &Path) -> Result<Vec<u8>, OgImageError> {
             "font file exceeds maximum size of {MAX_FONT_BYTES} bytes"
         )));
     }
-    std::fs::read(path).map_err(|err| {
-        tracing::error!(font_path = %path.display(), error = %err, "Failed to read font file");
-        OgImageError::FontLoad("could not read configured font file".to_owned())
-    })
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_FONT_BYTES));
+    file.take((MAX_FONT_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            tracing::error!(font_path = %path.display(), error = %err, "Failed to read font file");
+            OgImageError::FontLoad("could not read configured font file".to_owned())
+        })?;
+    if bytes.len() > MAX_FONT_BYTES {
+        tracing::error!(
+            font_path = %path.display(),
+            bytes = bytes.len(),
+            "Configured font file exceeded maximum allowed byte size while reading"
+        );
+        return Err(OgImageError::FontLoad(format!(
+            "font file exceeds maximum size of {MAX_FONT_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn load_font_file_into_db(
@@ -862,25 +926,47 @@ fn parse_and_validate_svg(
         .map_err(|err| OgImageError::SvgParse(err.to_string()))?;
 
     let mut element_count: usize = 0;
-    for node in doc.descendants().filter(roxmltree::Node::is_element) {
-        element_count += 1;
-        if element_count > MAX_SVG_ELEMENTS {
-            return Err(OgImageError::SvgTooLarge {
-                actual: element_count,
-                max: MAX_SVG_ELEMENTS,
-            });
-        }
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        let next_depth = if node.is_element() {
+            if depth > MAX_SVG_DEPTH {
+                return Err(OgImageError::SvgParse(format!(
+                    "SVG element nesting depth exceeds maximum allowed depth of {MAX_SVG_DEPTH}"
+                )));
+            }
+            element_count += 1;
+            if element_count > MAX_SVG_ELEMENTS {
+                return Err(OgImageError::SvgTooLarge {
+                    actual: element_count,
+                    max: MAX_SVG_ELEMENTS,
+                });
+            }
 
-        let tag = node.tag_name().name();
-        if tag.eq_ignore_ascii_case("script") {
-            return Err(OgImageError::ExternalResourceBlocked(
-                "<script> elements are not permitted in SVG input".to_owned(),
-            ));
-        }
+            let tag = node.tag_name().name();
+            if tag.eq_ignore_ascii_case("script") {
+                return Err(OgImageError::ExternalResourceBlocked(
+                    "<script> elements are not permitted in SVG input".to_owned(),
+                ));
+            }
 
-        for attr in node.attributes() {
-            if attr.name() == "href" {
-                validate_href_value(tag, attr.value(), allow_data_uri_images, max_data_uri_bytes)?;
+            for attr in node.attributes() {
+                if attr.name() == "href" {
+                    validate_href_value(
+                        tag,
+                        attr.value(),
+                        allow_data_uri_images,
+                        max_data_uri_bytes,
+                    )?;
+                }
+            }
+            depth + 1
+        } else {
+            depth
+        };
+
+        for child in node.children() {
+            if child.is_element() {
+                stack.push((child, next_depth));
             }
         }
     }
@@ -939,34 +1025,206 @@ fn validate_href_value(
     )))
 }
 
+fn dimensions_within_pixel_budget(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w.saturating_mul(h) <= MAX_EMBEDDED_IMAGE_PIXELS
+}
+
+fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u64, u64)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+
+    let mut pos = 2;
+    while pos < data.len() {
+        // Every JPEG marker begins with one or more 0xFF fill bytes.
+        if data[pos] != 0xFF {
+            return None;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return None;
+        }
+        let marker = data[pos];
+        pos += 1;
+
+        match marker {
+            // Stuffed zero is not a marker; EOI/SOS before SOF means no valid frame header.
+            0x00 | 0xD9 | 0xDA => return None,
+            // Standalone markers with no payload length.
+            0x01 | 0xD0..=0xD8 => continue,
+            _ => {}
+        }
+
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
+        if seg_len < 2 || pos.checked_add(seg_len).is_none_or(|end| end > data.len()) {
+            return None;
+        }
+
+        // Start-Of-Frame markers (excluding 0xC4 DHT, 0xC8 JPG, 0xCC DAC).
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            if seg_len < 7 {
+                return None;
+            }
+            let h = u16::from_be_bytes([data[pos + 3], data[pos + 4]]);
+            let w = u16::from_be_bytes([data[pos + 5], data[pos + 6]]);
+            return Some((u64::from(w), u64::from(h)));
+        }
+
+        pos += seg_len;
+    }
+
+    None
+}
+
+fn webp_dimensions_within_budget(data: &[u8]) -> bool {
+    if data.len() < 20 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return false;
+    }
+
+    let mut pos = 12;
+    let mut saw_image_header = false;
+    let mut chunks_seen = 0usize;
+
+    while pos + 8 <= data.len() {
+        chunks_seen += 1;
+        if chunks_seen > 64 {
+            return false;
+        }
+        let fourcc = &data[pos..pos + 4];
+        let chunk_len =
+            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(chunk_len) else {
+            return false;
+        };
+        if payload_end > data.len() {
+            return false;
+        }
+        let payload = &data[payload_start..payload_end];
+
+        match fourcc {
+            b"VP8 " => {
+                // Lossy VP8 bitstream: 3-byte frame tag (bit 0 == 0 for keyframe),
+                // 3-byte start code 0x9D 0x01 0x2A, then 14-bit LE width & height.
+                if payload.len() < 10
+                    || (payload[0] & 0x01) != 0
+                    || payload[3..6] != [0x9D, 0x01, 0x2A]
+                {
+                    return false;
+                }
+                let w = u64::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+                let h = u64::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+                if !dimensions_within_pixel_budget(w, h) {
+                    return false;
+                }
+                saw_image_header = true;
+            }
+            b"VP8L" => {
+                // Lossless VP8L: signature 0x2F followed by 14-bit (width-1) and 14-bit (height-1).
+                if payload.len() < 5 || payload[0] != 0x2F {
+                    return false;
+                }
+                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                let w = u64::from((bits & 0x3FFF) + 1);
+                let h = u64::from(((bits >> 14) & 0x3FFF) + 1);
+                if !dimensions_within_pixel_budget(w, h) {
+                    return false;
+                }
+                saw_image_header = true;
+            }
+            b"VP8X" => {
+                // Extended WebP: 4 bytes flags/reserved, then 24-bit LE (width-1) and (height-1).
+                if payload.len() < 10 {
+                    return false;
+                }
+                let w = u64::from(
+                    u32::from(payload[4])
+                        | (u32::from(payload[5]) << 8)
+                        | (u32::from(payload[6]) << 16),
+                ) + 1;
+                let h = u64::from(
+                    u32::from(payload[7])
+                        | (u32::from(payload[8]) << 8)
+                        | (u32::from(payload[9]) << 16),
+                ) + 1;
+                if !dimensions_within_pixel_budget(w, h) {
+                    return false;
+                }
+                saw_image_header = true;
+            }
+            b"ANMF" => {
+                // Animated WebP frame: 6 bytes X/Y origin, then 24-bit LE (width-1) and (height-1).
+                if payload.len() < 12 {
+                    return false;
+                }
+                let w = u64::from(
+                    u32::from(payload[6])
+                        | (u32::from(payload[7]) << 8)
+                        | (u32::from(payload[8]) << 16),
+                ) + 1;
+                let h = u64::from(
+                    u32::from(payload[9])
+                        | (u32::from(payload[10]) << 8)
+                        | (u32::from(payload[11]) << 16),
+                ) + 1;
+                if !dimensions_within_pixel_budget(w, h) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+
+        // RIFF chunks are padded to an even byte boundary.
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        let Some(next) = payload_start.checked_add(padded) else {
+            return false;
+        };
+        if next >= data.len() {
+            break;
+        }
+        pos = next;
+    }
+
+    saw_image_header
+}
+
 /// Checks encoded raster image headers for compressed pixel-bomb dimensions before decoding.
+///
+/// Fails closed on any unsupported format or malformed header.
 fn raster_dimensions_within_budget(mime: &str, data: &[u8]) -> bool {
-    let dims: Option<(u64, u64)> = match mime {
+    match mime {
         "image/png" => {
-            if data.len() >= 24 && &data[..8] == PNG_MAGIC && &data[12..16] == b"IHDR" {
+            if data.len() >= 24
+                && &data[..8] == PNG_MAGIC
+                && u32::from_be_bytes([data[8], data[9], data[10], data[11]]) == 13
+                && &data[12..16] == b"IHDR"
+            {
                 let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
                 let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-                Some((u64::from(w), u64::from(h)))
+                dimensions_within_pixel_budget(u64::from(w), u64::from(h))
             } else {
-                return false;
+                false
             }
         }
         "image/gif" => {
             if data.len() >= 10 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
                 let w = u16::from_le_bytes([data[6], data[7]]);
                 let h = u16::from_le_bytes([data[8], data[9]]);
-                Some((u64::from(w), u64::from(h)))
+                dimensions_within_pixel_budget(u64::from(w), u64::from(h))
             } else {
-                return false;
+                false
             }
         }
-        "image/jpg" | "image/jpeg" | "image/webp" => None,
-        _ => return false,
-    };
-
-    match dims {
-        Some((w, h)) => w > 0 && h > 0 && w.saturating_mul(h) <= MAX_EMBEDDED_IMAGE_PIXELS,
-        None => true,
+        "image/jpg" | "image/jpeg" => parse_jpeg_dimensions(data)
+            .is_some_and(|(w, h)| dimensions_within_pixel_budget(w, h)),
+        "image/webp" => webp_dimensions_within_budget(data),
+        _ => false,
     }
 }
 
@@ -1038,8 +1296,20 @@ fn rasterize_svg_blocking(
     })?;
 
     let tree_size = tree.size();
-    let sx = width as f32 / tree_size.width().max(1.0);
-    let sy = height as f32 / tree_size.height().max(1.0);
+    let tree_w = tree_size.width();
+    let tree_h = tree_size.height();
+    if !tree_w.is_finite() || !tree_h.is_finite() || tree_w <= 0.0 || tree_h <= 0.0 {
+        return Err(OgImageError::SvgParse(
+            "SVG document has non-positive or non-finite viewport dimensions".to_owned(),
+        ));
+    }
+    let sx = width as f32 / tree_w;
+    let sy = height as f32 / tree_h;
+    if !sx.is_finite() || !sy.is_finite() {
+        return Err(OgImageError::SvgParse(
+            "SVG viewport dimensions produce a non-finite render scale".to_owned(),
+        ));
+    }
 
     resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
 
@@ -1057,6 +1327,11 @@ mod tests {
         let png = Pixmap::new(320, 200).unwrap().encode_png().unwrap();
         assert!(is_valid_png_with_dimensions(&png, 320, 200));
         assert!(!is_valid_png_with_dimensions(&png, 1200, 630));
+        // Truncated 24-byte header prefix and trailing garbage must be rejected.
+        assert!(!is_valid_png_with_dimensions(&png[..24], 320, 200));
+        let mut with_trailing = png.clone();
+        with_trailing.push(0);
+        assert!(!is_valid_png_with_dimensions(&with_trailing, 320, 200));
         assert!(!is_valid_png_with_dimensions(b"not a png at all", 320, 200));
         assert!(!is_valid_png_with_dimensions(b"\x89PNG\r\n\x1a\nshort", 320, 200));
     }
@@ -1081,6 +1356,39 @@ mod tests {
         fake_gif.extend_from_slice(&10000_u16.to_le_bytes());
         fake_gif.extend_from_slice(&10000_u16.to_le_bytes());
         assert!(!raster_dimensions_within_budget("image/gif", &fake_gif));
+
+        // 26-byte lossless WebP (VP8L) declaring 16384x16384 pixels rejected.
+        let webp_vp8l_bomb = b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f\xff\xff\xff\x0f\0";
+        assert!(!raster_dimensions_within_budget("image/webp", webp_vp8l_bomb));
+
+        // Valid tiny WebP VP8L header (16x16 -> w-1=15, h-1=15) passes.
+        let bits: u32 = 15 | (15 << 14);
+        let mut valid_vp8l = b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f".to_vec();
+        valid_vp8l.extend_from_slice(&bits.to_le_bytes());
+        valid_vp8l.push(0);
+        assert!(raster_dimensions_within_budget("image/webp", &valid_vp8l));
+
+        // Oversized WebP VP8X (10000x10000) rejected; malformed WebP fails closed.
+        let mut webp_vp8x_bomb = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+        let dim_minus_one: u32 = 9999;
+        webp_vp8x_bomb.extend_from_slice(&dim_minus_one.to_le_bytes()[..3]);
+        webp_vp8x_bomb.extend_from_slice(&dim_minus_one.to_le_bytes()[..3]);
+        assert!(!raster_dimensions_within_budget("image/webp", &webp_vp8x_bomb));
+        assert!(!raster_dimensions_within_budget("image/webp", b"not a webp"));
+
+        // Oversized JPEG SOF0 (10000x10000) rejected; valid 64x64 JPEG SOF0 passes; junk fails closed.
+        let mut jpeg_bomb = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        jpeg_bomb.extend_from_slice(&10000_u16.to_be_bytes());
+        jpeg_bomb.extend_from_slice(&10000_u16.to_be_bytes());
+        jpeg_bomb.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        assert!(!raster_dimensions_within_budget("image/jpeg", &jpeg_bomb));
+
+        let mut jpeg_ok = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        jpeg_ok.extend_from_slice(&64_u16.to_be_bytes());
+        jpeg_ok.extend_from_slice(&64_u16.to_be_bytes());
+        jpeg_ok.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        assert!(raster_dimensions_within_budget("image/jpeg", &jpeg_ok));
+        assert!(!raster_dimensions_within_budget("image/jpeg", b"not a jpeg"));
     }
 
     #[test]
@@ -1162,6 +1470,18 @@ mod tests {
         let hit = renderer.render_card_png(&card).await?;
         assert_eq!(renderer.render_count(), 1);
         assert_eq!(hit.png, rendered.png);
+
+        // Truncated 24-byte PNG header prefix must also be rejected as a cache miss and re-rendered.
+        cache::put(
+            &cache_key,
+            STANDARD.encode(&rendered.png[..24]),
+            Duration::from_secs(300),
+        )
+        .await?;
+        assert!(renderer.try_read_cache(&cache_key, width, height).await.is_none());
+        let repaired = renderer.render_card_png(&card).await?;
+        assert_eq!(renderer.render_count(), 2);
+        assert_eq!(repaired.png, rendered.png);
         Ok(())
     }
 }
