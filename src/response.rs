@@ -19,26 +19,44 @@ pub fn if_none_match_matches(request: &Request, etag: &str) -> bool {
         return false;
     }
 
-    let header_values: Vec<&str> = request
+    let header_values: Vec<&[u8]> = request
         .headers()
         .get_all(header::IF_NONE_MATCH)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .map(header::HeaderValue::as_bytes)
         .collect();
 
-    etag_headers_match(&header_values, etag)
+    etag_headers_match(&header_values, etag.as_bytes())
 }
 
-fn etag_headers_match(header_values: &[&str], etag: &str) -> bool {
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn etag_headers_match(header_values: &[&[u8]], etag: &[u8]) -> bool {
     if header_values.is_empty() {
         return false;
     }
-    let Some(target_opaque) = parse_opaque_entity_tag(etag.trim()) else {
+    let Some(target_opaque) = parse_opaque_entity_tag(trim_http_ows(etag)) else {
         return false;
     };
 
     // RFC 9110 §13.1.2: `*` is an alternative to `#entity-tag`, not a list member.
-    if header_values.len() == 1 && header_values[0].trim() == "*" {
+    if header_values.len() == 1 && trim_http_ows(header_values[0]) == b"*" {
         return true;
     }
 
@@ -57,28 +75,30 @@ fn etag_headers_match(header_values: &[&str], etag: &str) -> bool {
 
 /// Parses a single RFC 9110 entity-tag (`[ "W/" ] DQUOTE *etagc DQUOTE`) and returns its
 /// quoted opaque-tag (including surrounding quotes) for weak comparison.
-fn parse_opaque_entity_tag(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+///
+/// Permits `obs-text` bytes (`0x80..=0xFF`) inside `etagc` per RFC 9110 §8.8.3.
+fn parse_opaque_entity_tag(raw: &[u8]) -> Option<&[u8]> {
+    let trimmed = trim_http_ows(raw);
     // Case-sensitive weak prefix per RFC 9110 §8.8.3 (`%s"W/"`).
-    let opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-    let inner = opaque.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.bytes().any(|b| b == b'"' || b < 0x21 || b == 0x7F) {
+    let opaque = trimmed.strip_prefix(b"W/").unwrap_or(trimmed);
+    let inner = opaque.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    if inner.iter().any(|&b| b == b'"' || b < 0x21 || b == 0x7F) {
         return None;
     }
     Some(opaque)
 }
 
 /// Splits an HTTP `#entity-tag` header value by commas outside double-quoted strings.
-fn split_entity_tag_list(input: &str) -> Vec<&str> {
+fn split_entity_tag_list(input: &[u8]) -> Vec<&[u8]> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
 
-    for (idx, b) in input.bytes().enumerate() {
+    for (idx, &b) in input.iter().enumerate() {
         match b {
             b'"' => in_quotes = !in_quotes,
             b',' if !in_quotes => {
-                let slice = input[start..idx].trim();
+                let slice = trim_http_ows(&input[start..idx]);
                 if !slice.is_empty() {
                     parts.push(slice);
                 }
@@ -88,7 +108,7 @@ fn split_entity_tag_list(input: &str) -> Vec<&str> {
         }
     }
 
-    let tail = input[start..].trim();
+    let tail = trim_http_ows(&input[start..]);
     if !tail.is_empty() {
         parts.push(tail);
     }
@@ -96,7 +116,10 @@ fn split_entity_tag_list(input: &str) -> Vec<&str> {
     parts
 }
 
-fn format_public_cache_control(max_age_secs: u64) -> String {
+/// Formats the standard public `Cache-Control` directive used by [`public_png_response`] and
+/// [`public_not_modified_response`].
+#[must_use]
+pub fn format_public_cache_control(max_age_secs: u64) -> String {
     if max_age_secs == 0 {
         "public, max-age=0, must-revalidate".to_owned()
     } else {
@@ -113,6 +136,13 @@ pub fn not_modified_response(etag: &str, cache_control: &str) -> Response {
         .with_header("etag", etag)
         .with_header("cache-control", cache_control)
         .with_header("x-content-type-options", "nosniff")
+}
+
+/// Builds a `304 Not Modified` HTTP response whose `Cache-Control` matches
+/// [`public_png_response`] for the same `max_age_secs` per RFC 9110 §15.4.5.
+pub fn public_not_modified_response(etag: &str, max_age_secs: u64) -> Response {
+    let cache_control = format_public_cache_control(max_age_secs);
+    not_modified_response(etag, &cache_control)
 }
 
 /// Builds a **publicly cacheable** PNG HTTP response with `ETag`, `If-None-Match` (`304`),
@@ -176,14 +206,23 @@ mod tests {
 
     #[test]
     fn rfc9110_etag_matching_handles_quoted_commas_multiple_headers_and_case_sensitive_weak() {
-        assert!(etag_headers_match(&["\"a,b\", \"c,d\""], "\"c,d\""));
-        assert!(!etag_headers_match(&["\"a,b\""], "\"a\""));
-        assert!(etag_headers_match(&["W/\"abc\""], "\"abc\""));
-        assert!(etag_headers_match(&["\"abc\""], "W/\"abc\""));
-        assert!(!etag_headers_match(&["w/\"abc\""], "\"abc\""));
-        assert!(etag_headers_match(&["*"], "\"abc\""));
-        assert!(!etag_headers_match(&["\"x\", *"], "\"abc\""));
-        assert!(etag_headers_match(&["\"first\"", "\"second\""], "\"second\""));
-        assert!(!etag_headers_match(&["abc"], "\"abc\""));
+        assert!(etag_headers_match(&[b"\"a,b\", \"c,d\""], b"\"c,d\""));
+        assert!(!etag_headers_match(&[b"\"a,b\""], b"\"a\""));
+        assert!(etag_headers_match(&[b"W/\"abc\""], b"\"abc\""));
+        assert!(etag_headers_match(&[b"\"abc\""], b"W/\"abc\""));
+        assert!(!etag_headers_match(&[b"w/\"abc\""], b"\"abc\""));
+        assert!(etag_headers_match(&[b"*"], b"\"abc\""));
+        assert!(!etag_headers_match(&[b"\"x\", *"], b"\"abc\""));
+        assert!(etag_headers_match(&[b"\"first\"", b"\"second\""], b"\"second\""));
+        assert!(!etag_headers_match(&[b"abc"], b"\"abc\""));
+        // RFC 9110 obs-text bytes inside one tag must not discard a matching ASCII tag on the same header line.
+        assert!(etag_headers_match(
+            &[b"\"obs\x80tag\", \"abc\""],
+            b"\"abc\""
+        ));
+        assert!(etag_headers_match(
+            &[b"\"obs\xfftag\""],
+            b"\"obs\xfftag\""
+        ));
     }
 }

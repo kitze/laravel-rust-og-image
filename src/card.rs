@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::config::{MAX_DIMENSION, MIN_DIMENSION};
 use crate::error::OgImageError;
 
@@ -298,16 +300,33 @@ fn char_width_units(ch: char) -> f32 {
         ' ' => 0.34,
         'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.38,
         'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' | '/' => 0.50,
-        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' | '—' => 1.32,
-        'A'..='Z' => 0.98,
+        'M' | 'W' => 1.45,
+        'm' | 'w' | '@' | '%' | '&' | '—' => 1.32,
+        'A'..='Z' => 1.02,
         '0'..='9' => 0.85,
         c if (c as u32) >= 0x2E80 => 1.55,
         _ => 0.80,
     }
 }
 
+fn grapheme_width_units(grapheme: &str) -> f32 {
+    let mut chars = grapheme.chars();
+    let Some(first) = chars.next() else {
+        return 0.0;
+    };
+    // Multi-scalar emoji sequences (ZWJ, variation selector, skin-tone modifiers) render as one wide glyph.
+    if grapheme.chars().any(|c| {
+        c == '\u{200D}'
+            || c == '\u{FE0F}'
+            || matches!(c as u32, 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0x1F300..=0x1FAFF)
+    }) {
+        return 1.55;
+    }
+    char_width_units(first)
+}
+
 fn str_width_units(text: &str) -> f32 {
-    text.chars().map(char_width_units).sum()
+    text.graphemes(true).map(grapheme_width_units).sum()
 }
 
 fn normalize_inline_whitespace(input: &str) -> String {
@@ -336,12 +355,12 @@ fn truncate_to_units(text: &str, max_units: f32) -> String {
     let budget = (max_units - ellipsis_w).max(0.5);
     let mut out = String::new();
     let mut used = 0.0_f32;
-    for ch in text.chars() {
-        let w = char_width_units(ch);
+    for grapheme in text.graphemes(true) {
+        let w = grapheme_width_units(grapheme);
         if used + w > budget && !out.is_empty() {
             break;
         }
-        out.push(ch);
+        out.push_str(grapheme);
         used += w;
     }
     while out.ends_with(' ') {
@@ -351,23 +370,24 @@ fn truncate_to_units(text: &str, max_units: f32) -> String {
     out
 }
 
-/// Measures `word` incrementally until either the entire word fits within `budget` (returning
-/// `(word.len(), total_width, false)`) or adding the next character would exceed `budget`
-/// (returning `(split_byte, width_so_far, true)` without scanning the remainder of `word`).
+/// Measures `word` incrementally by extended grapheme clusters until either the entire word fits
+/// within `budget` (returning `(word.len(), total_width, false)`) or adding the next grapheme
+/// would exceed `budget` (returning `(split_byte, width_so_far, true)` without scanning the
+/// remainder of `word`).
 fn measure_prefix_within_budget(word: &str, existing_w: f32, max_units: f32) -> (usize, f32, bool) {
     let mut split_byte = 0;
     let mut acc = 0.0_f32;
-    for (b_idx, ch) in word.char_indices() {
-        let w = char_width_units(ch);
+    for (b_idx, grapheme) in word.grapheme_indices(true) {
+        let w = grapheme_width_units(grapheme);
         if existing_w + acc + w > max_units {
             if b_idx == 0 && existing_w == 0.0 {
-                // Always make forward progress of at least one character on an empty line.
-                return (ch.len_utf8(), w, ch.len_utf8() < word.len());
+                // Always make forward progress of at least one grapheme cluster on an empty line.
+                return (grapheme.len(), w, grapheme.len() < word.len());
             }
             return (split_byte, acc, true);
         }
         acc += w;
-        split_byte = b_idx + ch.len_utf8();
+        split_byte = b_idx + grapheme.len();
     }
     (word.len(), acc, false)
 }
@@ -503,8 +523,9 @@ pub fn render_card_svg(
     } * scale;
     let title_px = base_title_px.clamp(18.0, 96.0);
     let title_line_h = (title_px * 1.18).round();
-    // Each normalized width unit corresponds roughly to 0.62 * font_size in sans-serif faces.
-    let title_max_units = text_area_width / (title_px * 0.62);
+    // Use a conservative bold-weight horizontal advance estimate (~0.74 * font_size per unit) so
+    // wide uppercase Latin and CJK glyphs wrap inside the text area before clipping.
+    let title_max_units = text_area_width / (title_px * 0.74);
     let title_lines = wrap_text(&normalized_title, title_max_units, MAX_TITLE_LINES);
 
     let subtitle_px = (28.0 * scale).clamp(12.0, 44.0);
@@ -537,14 +558,18 @@ pub fn render_card_svg(
             }
         });
 
+    let badge_pad_x = (18.0 * scale).max(6.0);
+    let max_badge_width = w * 0.38;
+    let max_badge_units =
+        (((max_badge_width - 2.0 * badge_pad_x).max(badge_px)) / (badge_px * 0.70)).min(22.0);
     let badge_text = card
         .badge
         .as_deref()
         .map(normalize_inline_whitespace)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            if str_width_units(&s) > 22.0 {
-                truncate_to_units(&s, 22.0)
+            if str_width_units(&s) > max_badge_units {
+                truncate_to_units(&s, max_badge_units)
             } else {
                 s
             }
@@ -570,7 +595,7 @@ pub fn render_card_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
     );
 
-    // Defs: subtle ambient radial glows + top accent gradient bar.
+    // Defs: subtle ambient radial glows + top accent gradient bar + content text clip rect.
     let _ = write!(
         svg,
         r##"<defs>
@@ -586,6 +611,9 @@ pub fn render_card_svg(
     <stop offset="0%" stop-color="{accent_secondary}" stop-opacity="0.22"/>
     <stop offset="100%" stop-color="{accent_secondary}" stop-opacity="0"/>
   </radialGradient>
+  <clipPath id="og-text-clip">
+    <rect x="{pad_x:.1}" y="0" width="{text_area_width:.1}" height="{height}"/>
+  </clipPath>
 </defs>"##
     );
 
@@ -625,10 +653,9 @@ pub fn render_card_svg(
 
     if let Some(badge) = &badge_text {
         let escaped = escape_xml(badge);
-        let badge_pad_x = 18.0 * scale;
         let badge_h = (badge_px * 2.0).round();
-        let est_text_w = str_width_units(badge) * badge_px * 0.62;
-        let badge_w = (est_text_w + badge_pad_x * 2.0).clamp(64.0 * scale, w * 0.38);
+        let est_text_w = str_width_units(badge) * badge_px * 0.70;
+        let badge_w = (est_text_w + badge_pad_x * 2.0).clamp(64.0 * scale, max_badge_width);
         let badge_x = if has_mark {
             w - pad_x - mark_box - 24.0 * scale - badge_w
         } else {
@@ -639,10 +666,13 @@ pub fn render_card_svg(
         let badge_r = badge_h / 2.0;
         let text_cx = badge_x + badge_w / 2.0;
         let text_y = badge_y + badge_h * 0.66;
+        let clip_x = badge_x + 4.0 * scale;
+        let clip_w = (badge_w - 8.0 * scale).max(1.0);
         let _ = write!(
             svg,
-            r#"<rect x="{badge_x:.1}" y="{badge_y:.1}" width="{badge_w:.1}" height="{badge_h:.1}" rx="{badge_r:.1}" fill="{accent}" fill-opacity="0.18" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
-<text x="{text_cx:.1}" y="{text_y:.1}" text-anchor="middle" fill="{fg}" font-family="{font_family}" font-size="{badge_px:.1}" font-weight="600">{escaped}</text>"#
+            r#"<clipPath id="og-badge-clip"><rect x="{clip_x:.1}" y="{badge_y:.1}" width="{clip_w:.1}" height="{badge_h:.1}" rx="{badge_r:.1}"/></clipPath>
+<rect x="{badge_x:.1}" y="{badge_y:.1}" width="{badge_w:.1}" height="{badge_h:.1}" rx="{badge_r:.1}" fill="{accent}" fill-opacity="0.18" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+<g clip-path="url(#og-badge-clip)"><text x="{text_cx:.1}" y="{text_y:.1}" text-anchor="middle" fill="{fg}" font-family="{font_family}" font-size="{badge_px:.1}" font-weight="600">{escaped}</text></g>"#
         );
         if eyebrow_text.is_none() {
             cursor_y = badge_y + badge_h + 34.0 * scale;
@@ -682,6 +712,10 @@ pub fn render_card_svg(
     let remaining_v = (available_bottom - cursor_y - content_h).max(0.0);
     let mut y = cursor_y + (remaining_v * 0.38) + title_px * 0.85;
 
+    if !title_lines.is_empty() || !subtitle_lines.is_empty() {
+        svg.push_str(r#"<g clip-path="url(#og-text-clip)">"#);
+    }
+
     for line in &title_lines {
         let escaped = escape_xml(line);
         let _ = write!(
@@ -701,6 +735,10 @@ pub fn render_card_svg(
             );
             y += subtitle_line_h;
         }
+    }
+
+    if !title_lines.is_empty() || !subtitle_lines.is_empty() {
+        svg.push_str("</g>");
     }
 
     // Optional bottom divider + footer.

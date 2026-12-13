@@ -15,8 +15,9 @@ use laravel_rust_og_image::{
     MAX_BADGE_BYTES, MAX_CUSTOM_MARK_SVG_BYTES, MAX_EYEBROW_BYTES, MAX_FONT_FAMILY_BYTES,
     MAX_FOOTER_BYTES, MAX_SUBTITLE_BYTES, MAX_TITLE_BYTES, OgCard, OgImageConfig, OgImageError,
     OgImageRenderer, OgImageServiceProvider, PageSeo, RenderedOgImage, apply_page_seo, build_head,
-    escape_xml, if_none_match_matches, not_modified_response, png_response, private_png_response,
-    public_png_response, try_build_head, validate_hex_color, wrap_text,
+    escape_xml, format_public_cache_control, if_none_match_matches, not_modified_response,
+    png_response, private_png_response, public_not_modified_response, public_png_response,
+    try_build_head, validate_hex_color, wrap_text,
 };
 use resvg::tiny_skia::Pixmap;
 use serde_json::json;
@@ -112,7 +113,7 @@ fn configure_app() -> ApplicationBuilder {
                         if let Some(etag) = renderer.etag_for(&card).await?
                             && if_none_match_matches(&request, &etag)
                         {
-                            return Ok(not_modified_response(&etag, "public, max-age=3600"));
+                            return Ok(public_not_modified_response(&etag, 3600));
                         }
                         let rendered = renderer.render_card_png(&card).await?;
                         Ok(public_png_response(rendered, &request, 3600))
@@ -696,18 +697,21 @@ async fn serves_public_and_private_pngs_with_rfc9110_if_none_match_and_fast_304(
             "public, max-age=600, stale-while-revalidate=4200",
         );
 
-    // Fast 304 route using etag_for does not re-render on conditional hit.
+    // Fast 304 route using etag_for does not re-render on conditional hit and preserves identical Cache-Control.
     let renderer = app.resolve::<OgImageRenderer>().await;
     let fast_first = app.get("/og/fast-304.png").await;
     fast_first.assert_ok();
     let fast_etag = fast_first.header("etag").unwrap().to_owned();
+    let fast_cc = fast_first.header("cache-control").unwrap().to_owned();
+    assert_eq!(fast_cc, format_public_cache_control(3600));
     let count_after_first = renderer.render_count();
 
     app.get("/og/fast-304.png")
         .header("if-none-match", &fast_etag)
         .await
         .assert_status(304)
-        .assert_header("etag", &fast_etag);
+        .assert_header("etag", &fast_etag)
+        .assert_header("cache-control", &fast_cc);
     assert_eq!(renderer.render_count(), count_after_first);
 
     Ok(())
@@ -920,4 +924,185 @@ async fn hardening_blocks_deep_svg_webp_jpeg_bombs_nonregular_fonts_subpixel_sca
         start.elapsed()
     );
     assert_eq!(lines.len(), 40_000);
+}
+
+#[tokio::test]
+async fn single_flight_survives_leader_cancellation_and_font_order_changes_fingerprint() {
+    let font_a = find_system_ttf_font().expect("expected primary system font");
+    let mut cfg = OgImageConfig::default();
+    cfg.load_system_fonts = false;
+    cfg.cache_ttl_secs = 0;
+    cfg.font_paths = font_a.display().to_string();
+    cfg.max_concurrent_renders = 1;
+    cfg.render_queue_timeout_ms = 0;
+
+    // Leader cancellation while single-flight render is in progress must still let follower succeed
+    // with exactly 1 completed rasterization (no duplicate render, no spurious Busy).
+    let renderer = Arc::new(OgImageRenderer::try_new(cfg).expect("renderer"));
+    let card = Arc::new(
+        OgCard::new("Leader Cancellation Resilience Test")
+            .subtitle("Cancelling the first requester must not break waiting followers.")
+            .size(1600, 900),
+    );
+
+    let r_leader = Arc::clone(&renderer);
+    let c_leader = Arc::clone(&card);
+    let leader = tokio::spawn(async move { r_leader.render_card_png(&c_leader).await });
+
+    // Let the leader enter single-flight and start the detached render coordinator.
+    tokio::task::yield_now().await;
+
+    let r_follower = Arc::clone(&renderer);
+    let c_follower = Arc::clone(&card);
+    let follower = tokio::spawn(async move { r_follower.render_card_png(&c_follower).await });
+
+    tokio::task::yield_now().await;
+    leader.abort();
+    let _ = leader.await;
+
+    let follower_res = follower
+        .await
+        .expect("follower task joined")
+        .expect("follower must succeed even after leader abort");
+    assert_eq!(png_ihdr_dimensions(&follower_res.png), (1600, 900));
+    assert_eq!(
+        renderer.render_count(),
+        1,
+        "exactly one rasterization should occur when leader cancels and follower finishes"
+    );
+
+    // Registering two non-preferred fonts in opposite orders resolves different default fallback
+    // families and must produce different renders / fingerprints (different output when rendered).
+    if let Some(font_b) = find_second_system_ttf_font(&font_a) {
+        let bytes_a = std::fs::read(&font_a).unwrap();
+        let bytes_b = std::fs::read(&font_b).unwrap();
+
+        let mut cfg_ab = OgImageConfig::default();
+        cfg_ab.load_system_fonts = false;
+        cfg_ab.cache_ttl_secs = 0;
+        cfg_ab.default_font_family = "NonExistentPreferredFamily, sans-serif".to_owned();
+        let r_ab = OgImageRenderer::new(cfg_ab.clone())
+            .with_font_bytes(&bytes_a)
+            .unwrap()
+            .with_font_bytes(&bytes_b)
+            .unwrap();
+        let r_ba = OgImageRenderer::new(cfg_ab)
+            .with_font_bytes(&bytes_b)
+            .unwrap()
+            .with_font_bytes(&bytes_a)
+            .unwrap();
+
+        let sample = OgCard::new("Fallback Order Test").size(400, 220);
+        let img_ab = r_ab.render_card_png(&sample).await.unwrap();
+        let img_ba = r_ba.render_card_png(&sample).await.unwrap();
+        // If the two fonts have distinct families, they render differently and must not collide.
+        let fam_ab = r_ab
+            .fontdb()
+            .query(&resvg::usvg::fontdb::Query {
+                families: &[resvg::usvg::fontdb::Family::SansSerif],
+                ..Default::default()
+            })
+            .and_then(|id| r_ab.fontdb().face(id).and_then(|f| f.families.first().cloned()));
+        let fam_ba = r_ba
+            .fontdb()
+            .query(&resvg::usvg::fontdb::Query {
+                families: &[resvg::usvg::fontdb::Family::SansSerif],
+                ..Default::default()
+            })
+            .and_then(|id| r_ba.fontdb().face(id).and_then(|f| f.families.first().cloned()));
+        if fam_ab != fam_ba {
+            assert_ne!(img_ab.etag, img_ba.etag);
+        }
+    }
+}
+
+#[tokio::test]
+async fn element_count_error_grapheme_wrapping_badge_title_clipping_and_strict_json_ld() {
+    let font_path = find_system_ttf_font().expect("expected system font");
+    let mut cfg = OgImageConfig::default();
+    cfg.load_system_fonts = false;
+    cfg.cache_ttl_secs = 0;
+    cfg.max_svg_bytes = 2 * 1024 * 1024;
+    cfg.font_paths = font_path.display().to_string();
+    let renderer = OgImageRenderer::try_new(cfg).expect("renderer");
+
+    // 1. Exceeding MAX_SVG_ELEMENTS returns SvgTooManyElements (not SvgTooLarge reporting bytes).
+    let mut many_elems =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">"#);
+    for _ in 0..10_005 {
+        many_elems.push_str("<g/>");
+    }
+    many_elems.push_str("</svg>");
+    let elem_err = renderer
+        .render_svg_to_png(&many_elems, 200, 200)
+        .await
+        .expect_err("too many SVG elements must fail");
+    assert!(
+        matches!(elem_err, OgImageError::SvgTooManyElements { actual, max } if actual > max),
+        "expected SvgTooManyElements, got {elem_err:?}"
+    );
+    assert!(elem_err.to_string().contains("elements"));
+
+    // 2. Grapheme cluster safety: combining acute accent, skin-tone modifier, and ZWJ emoji stay intact.
+    let decomposed = wrap_text("aaaae\u{301}x", 4.0, 2);
+    assert_eq!(decomposed.len(), 2);
+    assert!(
+        !decomposed[1].starts_with('\u{301}'),
+        "combining mark must never be split onto the next line: {decomposed:?}"
+    );
+    let emoji_seq = "👩\u{200D}🚀👍🏽👩\u{200D}🚀👍🏽";
+    let wrapped_emoji = wrap_text(emoji_seq, 4.0, 2);
+    for line in &wrapped_emoji {
+        assert!(!line.starts_with('\u{200D}'));
+        assert!(!line.starts_with('\u{1F3FD}'));
+    }
+
+    // 3. 200x200 card with 16 uppercase W badge truncates within badge area & clips cleanly.
+    let small_badge_card = OgCard::new("Small")
+        .badge("WWWWWWWWWWWWWWWW")
+        .size(200, 200);
+    let small_svg = renderer.render_card_svg(&small_badge_card).unwrap();
+    assert!(small_svg.contains("og-badge-clip"));
+    assert!(small_svg.contains("…"));
+    let small_png = renderer.render_card_png(&small_badge_card).await.unwrap();
+    assert_eq!(png_ihdr_dimensions(&small_png.png), (200, 200));
+
+    // 4. Wide bold title (22 uppercase W) wraps and stays clipped within the content rectangle.
+    let wide_title_card = OgCard::new("W".repeat(22)).size(1200, 630);
+    let wide_svg = renderer.render_card_svg(&wide_title_card).unwrap();
+    assert!(wide_svg.contains("og-text-clip"));
+    assert!(
+        wide_svg.matches("<text ").count() >= 2,
+        "22 bold W characters should wrap onto multiple lines:\n{wide_svg}"
+    );
+    let wide_png = renderer.render_card_png(&wide_title_card).await.unwrap();
+    assert_eq!(png_ihdr_dimensions(&wide_png.png), (1200, 630));
+
+    // 5. Strict JSON-LD rejects malformed @type arrays and @graph containers with custom @context/@id.
+    for bad_ld in [
+        json!({ "@type": ["Article", 42, null], "headline": "Bad" }),
+        json!({ "@type": ["Article", "   "], "headline": "Blank" }),
+        json!({ "@type": [], "headline": "Empty" }),
+        json!({
+            "@context": { "@vocab": "https://example.org/vocab#" },
+            "@graph": [{ "@type": "Article", "headline": "Custom vocab" }]
+        }),
+        json!({
+            "@id": "https://example.org/graph#main",
+            "@graph": [{ "@type": "Article", "headline": "Named graph" }]
+        }),
+    ] {
+        let seo = PageSeo::new("Strict JSON-LD").json_ld(bad_ld.clone());
+        assert!(
+            matches!(try_build_head(&seo), Err(OgImageError::InvalidInput(_))),
+            "expected try_build_head to reject {bad_ld}"
+        );
+    }
+
+    // Valid multi-type array and standard schema.org @graph are still accepted in strict mode.
+    let valid_multi = PageSeo::new("Valid").json_ld(json!({
+        "@context": "https://schema.org",
+        "@graph": [{ "@type": ["Article", "NewsArticle"], "headline": "OK" }]
+    }));
+    assert!(try_build_head(&valid_multi).is_ok());
 }

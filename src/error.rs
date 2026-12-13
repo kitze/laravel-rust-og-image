@@ -20,6 +20,10 @@ pub enum OgImageError {
     #[status(413)]
     SvgTooLarge { actual: usize, max: usize },
 
+    #[error("SVG contains {actual} elements; maximum allowed is {max}.")]
+    #[status(413)]
+    SvgTooManyElements { actual: usize, max: usize },
+
     #[error("External or unsafe SVG resource reference blocked: {0}")]
     #[status(400)]
     ExternalResourceBlocked(String),

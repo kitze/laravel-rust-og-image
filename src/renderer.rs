@@ -19,7 +19,7 @@ use crate::card::{OgCard, render_card_svg, validate_dimensions};
 use crate::config::OgImageConfig;
 use crate::error::OgImageError;
 
-const RENDER_CACHE_VERSION: &str = "v2";
+const RENDER_CACHE_VERSION: &str = "v3";
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_PNG_BASE64_BYTES: usize = 32 * 1024 * 1024;
@@ -27,8 +27,27 @@ const MAX_SVG_ELEMENTS: usize = 10_000;
 const MAX_SVG_DEPTH: usize = 64;
 const MAX_EMBEDDED_IMAGE_PIXELS: u64 = 4096 * 4096;
 
-type SingleFlightResult = Result<RenderedOgImage, OgImageError>;
+struct CompletedRender {
+    image: RenderedOgImage,
+    cached_record: Option<String>,
+    cache_written: AtomicBool,
+}
+
+type SingleFlightResult = Result<Arc<CompletedRender>, OgImageError>;
 type SingleFlightMap = Mutex<HashMap<String, watch::Receiver<Option<SingleFlightResult>>>>;
+
+/// Computes IEEE 802.3 CRC-32 used by PNG chunk framing.
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 /// Computes a strong quoted SHA-256 `ETag` (`"<32-hex>"`) from encoded PNG bytes.
 #[must_use]
@@ -38,8 +57,8 @@ pub fn compute_png_etag(png: &[u8]) -> String {
 }
 
 /// Validates that a byte slice is a structurally complete PNG (`PNG_MAGIC`, valid `IHDR` with
-/// expected dimensions, well-formed chunk framing, at least one `IDAT` chunk, and terminating
-/// `IEND` chunk at EOF).
+/// expected dimensions, valid IEEE CRC-32 checksum on every chunk, at least one `IDAT` chunk,
+/// and terminating `IEND` chunk at EOF).
 fn is_valid_png_with_dimensions(png: &[u8], expected_width: u32, expected_height: u32) -> bool {
     // Minimum valid PNG: 8-byte magic + 25-byte IHDR + 12-byte IDAT + 12-byte IEND.
     if png.len() < 57 || &png[..8] != PNG_MAGIC {
@@ -48,6 +67,10 @@ fn is_valid_png_with_dimensions(png: &[u8], expected_width: u32, expected_height
 
     let ihdr_len = u32::from_be_bytes([png[8], png[9], png[10], png[11]]);
     if ihdr_len != 13 || &png[12..16] != b"IHDR" {
+        return false;
+    }
+    let ihdr_expected_crc = u32::from_be_bytes([png[29], png[30], png[31], png[32]]);
+    if png_crc32(&png[12..29]) != ihdr_expected_crc {
         return false;
     }
     let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
@@ -69,6 +92,16 @@ fn is_valid_png_with_dimensions(png: &[u8], expected_width: u32, expected_height
             return false;
         };
         if next_pos > png.len() {
+            return false;
+        }
+        let crc_start = next_pos - 4;
+        let expected_crc = u32::from_be_bytes([
+            png[crc_start],
+            png[crc_start + 1],
+            png[crc_start + 2],
+            png[crc_start + 3],
+        ]);
+        if png_crc32(&png[pos + 4..crc_start]) != expected_crc {
             return false;
         }
 
@@ -169,7 +202,7 @@ impl Drop for InFlightGuard {
 }
 
 enum SingleFlightSlot {
-    Leader(InFlightGuard),
+    Leader(InFlightGuard, watch::Receiver<Option<SingleFlightResult>>),
     Follower(watch::Receiver<Option<SingleFlightResult>>),
 }
 
@@ -481,13 +514,14 @@ impl OgImageRenderer {
             .await
     }
 
-    async fn render_svg_to_png_with_snapshot(
+    async fn render_completed_with_snapshot(
         &self,
-        svg: &str,
+        svg: String,
         width: u32,
         height: u32,
         snapshot: FontSnapshot,
-    ) -> Result<Vec<u8>, OgImageError> {
+        encode_cache_record: bool,
+    ) -> Result<Arc<CompletedRender>, OgImageError> {
         validate_dimensions(width, height)?;
         let max_bytes = self.config.effective_max_svg_bytes();
         if svg.len() > max_bytes {
@@ -499,7 +533,6 @@ impl OgImageRenderer {
 
         let permit = self.acquire_render_permit().await?;
 
-        let svg_owned = svg.to_owned();
         let fontdb = snapshot.db;
         let default_family = primary_font_family(self.config.effective_font_family()).to_owned();
         let allow_data_uri = self.config.allow_data_uri_images;
@@ -509,7 +542,7 @@ impl OgImageRenderer {
         tokio::task::spawn_blocking(move || {
             let _permit: OwnedSemaphorePermit = permit;
             let png = rasterize_svg_blocking(
-                &svg_owned,
+                &svg,
                 width,
                 height,
                 fontdb,
@@ -518,10 +551,38 @@ impl OgImageRenderer {
                 max_data_uri_bytes,
             )?;
             render_count.fetch_add(1, Ordering::Relaxed);
-            Ok(png)
+            let digest_hex = hex::encode(Sha256::digest(&png));
+            let etag = format!("\"{}\"", &digest_hex[..32]);
+            let cached_record = encode_cache_record
+                .then(|| format!("{RENDER_CACHE_VERSION}:{digest_hex}:{}", STANDARD.encode(&png)));
+            Ok(Arc::new(CompletedRender {
+                image: RenderedOgImage {
+                    png,
+                    etag,
+                    width,
+                    height,
+                },
+                cached_record,
+                cache_written: AtomicBool::new(false),
+            }))
         })
         .await
         .map_err(|err| OgImageError::Render(format!("render worker task failed: {err}")))?
+    }
+
+    async fn render_svg_to_png_with_snapshot(
+        &self,
+        svg: &str,
+        width: u32,
+        height: u32,
+        snapshot: FontSnapshot,
+    ) -> Result<Vec<u8>, OgImageError> {
+        let completed = self
+            .render_completed_with_snapshot(svg.to_owned(), width, height, snapshot, false)
+            .await?;
+        Ok(Arc::try_unwrap(completed)
+            .map(|c| c.image.png)
+            .unwrap_or_else(|c| c.image.png.clone()))
     }
 
     async fn acquire_render_permit(&self) -> Result<OwnedSemaphorePermit, OgImageError> {
@@ -581,39 +642,73 @@ impl OgImageRenderer {
                 return Ok(hit);
             }
 
-            match self.enter_single_flight(&cache_key) {
-                SingleFlightSlot::Follower(mut rx) => {
-                    if let Ok(result_guard) = rx.wait_for(Option::is_some).await
-                        && let Some(result) = result_guard.as_ref()
-                    {
-                        return result.clone();
-                    }
-                    // Leader dropped before completing; loop around to check cache or take over.
-                }
-                SingleFlightSlot::Leader(guard) => {
+            let mut rx = match self.enter_single_flight(&cache_key) {
+                SingleFlightSlot::Follower(rx) => rx,
+                SingleFlightSlot::Leader(guard, rx) => {
                     // Re-check cache in case a previous leader populated it just before we entered.
                     if use_cache
                         && let Some(hit) = self.try_read_cache(&cache_key, width, height).await
                     {
-                        guard.finish(Ok(hit.clone()));
+                        guard.finish(Ok(Arc::new(CompletedRender {
+                            image: hit.clone(),
+                            cached_record: None,
+                            cache_written: AtomicBool::new(true),
+                        })));
                         return Ok(hit);
                     }
 
-                    let render_result = self
-                        .render_svg_to_png_with_snapshot(&svg, width, height, snapshot.clone())
-                        .await
-                        .map(|png| RenderedOgImage::from_png(png, width, height));
+                    // Run rasterization in an independently owned task that holds `InFlightGuard`
+                    // so cancelling the original caller preserves single-flight deduplication for
+                    // waiting followers without duplicate renders or spurious Busy errors.
+                    let renderer = self.clone();
+                    let svg_owned = svg.clone();
+                    let snap_owned = snapshot.clone();
+                    let encode_cache = self.config.cache_ttl_secs > 0;
+                    tokio::spawn(async move {
+                        let result = renderer
+                            .render_completed_with_snapshot(
+                                svg_owned,
+                                width,
+                                height,
+                                snap_owned,
+                                encode_cache,
+                            )
+                            .await;
+                        guard.finish(result);
+                    });
 
-                    if let Ok(rendered) = &render_result
-                        && use_cache
-                    {
-                        self.store_cache(&cache_key, &etag_key, rendered).await;
-                    }
-
-                    guard.finish(render_result.clone());
-                    return render_result;
+                    rx
                 }
+            };
+
+            let maybe_result = rx
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(result_cloned) = maybe_result {
+                return match result_cloned {
+                    Ok(completed) => {
+                        if use_cache
+                            && let Some(record) = completed.cached_record.as_deref()
+                            && !completed.cache_written.swap(true, Ordering::AcqRel)
+                        {
+                            self.store_cache_record(
+                                &cache_key,
+                                &etag_key,
+                                record,
+                                &completed.image.etag,
+                            )
+                            .await;
+                        }
+                        Ok(Arc::try_unwrap(completed)
+                            .map(|c| c.image)
+                            .unwrap_or_else(|c| c.image.clone()))
+                    }
+                    Err(err) => Err(err),
+                };
             }
+            // Coordinator aborted before publishing; loop around to check cache or take over.
         }
     }
 
@@ -627,12 +722,15 @@ impl OgImageRenderer {
         }
 
         let (tx, rx) = watch::channel(None);
-        map.insert(key.to_owned(), rx);
-        SingleFlightSlot::Leader(InFlightGuard {
-            map: Arc::clone(&self.in_flight),
-            key: key.to_owned(),
-            tx: Some(tx),
-        })
+        map.insert(key.to_owned(), rx.clone());
+        SingleFlightSlot::Leader(
+            InFlightGuard {
+                map: Arc::clone(&self.in_flight),
+                key: key.to_owned(),
+                tx: Some(tx),
+            },
+            rx,
+        )
     }
 
     async fn try_read_cache(
@@ -643,7 +741,7 @@ impl OgImageRenderer {
     ) -> Option<RenderedOgImage> {
         match cache::get::<String>(cache_key).await {
             Ok(Some(encoded)) => {
-                if encoded.len() > MAX_CACHED_PNG_BASE64_BYTES {
+                if encoded.len() > MAX_CACHED_PNG_BASE64_BYTES + 128 {
                     tracing::warn!(
                         cache_key = %cache_key,
                         encoded_len = encoded.len(),
@@ -651,22 +749,26 @@ impl OgImageRenderer {
                     );
                     return None;
                 }
-                match STANDARD.decode(encoded.as_bytes()) {
-                    Ok(png) if is_valid_png_with_dimensions(&png, width, height) => {
-                        Some(RenderedOgImage::from_png(png, width, height))
-                    }
-                    Ok(_) => {
+                let cache_key_owned = cache_key.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    decode_and_verify_cache_record(&encoded, width, height)
+                })
+                .await
+                {
+                    Ok(Ok(image)) => Some(image),
+                    Ok(Err(reason)) => {
                         tracing::warn!(
-                            cache_key = %cache_key,
-                            "Ignoring cached OG PNG entry with invalid PNG header or mismatched dimensions"
+                            cache_key = %cache_key_owned,
+                            reason = %reason,
+                            "Ignoring invalid or corrupted cached OG PNG entry"
                         );
                         None
                     }
                     Err(err) => {
                         tracing::warn!(
-                            cache_key = %cache_key,
+                            cache_key = %cache_key_owned,
                             error = %err,
-                            "Ignoring corrupted cached OG PNG entry"
+                            "Cached OG PNG verification worker failed; rendering fresh"
                         );
                         None
                     }
@@ -684,10 +786,15 @@ impl OgImageRenderer {
         }
     }
 
-    async fn store_cache(&self, cache_key: &str, etag_key: &str, rendered: &RenderedOgImage) {
+    async fn store_cache_record(
+        &self,
+        cache_key: &str,
+        etag_key: &str,
+        record: &str,
+        etag: &str,
+    ) {
         let ttl = Duration::from_secs(self.config.cache_ttl_secs);
-        let encoded = STANDARD.encode(&rendered.png);
-        if let Err(err) = cache::put(cache_key, encoded, ttl).await {
+        if let Err(err) = cache::put(cache_key, record.to_owned(), ttl).await {
             tracing::warn!(
                 cache_key = %cache_key,
                 error = %err,
@@ -695,7 +802,7 @@ impl OgImageRenderer {
             );
             return;
         }
-        if let Err(err) = cache::put(etag_key, rendered.etag.clone(), ttl).await {
+        if let Err(err) = cache::put(etag_key, etag.to_owned(), ttl).await {
             tracing::warn!(
                 cache_key = %etag_key,
                 error = %err,
@@ -726,6 +833,47 @@ impl OgImageRenderer {
         hasher.update(svg.as_bytes());
         hex::encode(hasher.finalize())
     }
+}
+
+fn decode_and_verify_cache_record(
+    raw: &str,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<RenderedOgImage, &'static str> {
+    let rest = raw
+        .strip_prefix(RENDER_CACHE_VERSION)
+        .and_then(|s| s.strip_prefix(':'))
+        .ok_or("unversioned or mismatched cache record version")?;
+    let (expected_digest, b64) = rest
+        .split_once(':')
+        .ok_or("malformed cache record envelope")?;
+    if expected_digest.len() != 64
+        || !expected_digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid digest format in cache record");
+    }
+    if b64.len() > MAX_CACHED_PNG_BASE64_BYTES {
+        return Err("oversized base64 payload in cache record");
+    }
+    let png = STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|_| "corrupted base64 payload in cache record")?;
+    let actual_digest = hex::encode(Sha256::digest(&png));
+    if actual_digest != expected_digest {
+        return Err("SHA-256 digest mismatch in cached PNG payload");
+    }
+    if !is_valid_png_with_dimensions(&png, expected_width, expected_height) {
+        return Err("invalid PNG structure, CRC, or mismatched dimensions");
+    }
+    let etag = format!("\"{}\"", &actual_digest[..32]);
+    Ok(RenderedOgImage {
+        png,
+        etag,
+        width: expected_width,
+        height: expected_height,
+    })
 }
 
 fn is_quoted_etag(etag: &str) -> bool {
@@ -822,6 +970,32 @@ fn load_font_file_into_db(
     Ok(added)
 }
 
+fn hash_resolved_face(hasher: &mut Sha256, db: &fontdb::Database, label: &str, family: fontdb::Family<'_>) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"=");
+    let query = fontdb::Query {
+        families: &[family],
+        ..fontdb::Query::default()
+    };
+    if let Some(face_id) = db.query(&query)
+        && let Some(face) = db.face(face_id)
+    {
+        let primary = face.families.first().map_or("", |(n, _)| n.as_str());
+        hasher.update(face.post_script_name.as_bytes());
+        hasher.update(b"|");
+        hasher.update(primary.as_bytes());
+        hasher.update(b"|");
+        hasher.update(face.weight.0.to_le_bytes());
+        let _ = db.with_face_data(face_id, |data, index| {
+            hasher.update(index.to_le_bytes());
+            hasher.update(Sha256::digest(data));
+        });
+    } else {
+        hasher.update(b"<none>");
+    }
+    hasher.update(b";");
+}
+
 fn compute_font_fingerprint(
     db: &fontdb::Database,
     registered_digests: &BTreeSet<[u8; 32]>,
@@ -835,6 +1009,20 @@ fn compute_font_fingerprint(
     hasher.update(default_font_family.as_bytes());
     hasher.update(b":");
     hasher.update((db.len() as u64).to_le_bytes());
+
+    // Capture effective resolved generic & primary family mappings (including font-file content
+    // digests for system fonts) so registration-order fallbacks and system font updates never
+    // collide in a shared cache.
+    hasher.update(b":resolved:");
+    hash_resolved_face(&mut hasher, db, "sans", fontdb::Family::SansSerif);
+    hash_resolved_face(&mut hasher, db, "serif", fontdb::Family::Serif);
+    hash_resolved_face(&mut hasher, db, "mono", fontdb::Family::Monospace);
+    hash_resolved_face(
+        &mut hasher,
+        db,
+        "primary",
+        fontdb::Family::Name(primary_font_family(default_font_family)),
+    );
 
     let mut face_descriptors: BTreeSet<String> = BTreeSet::new();
     for face in db.faces() {
@@ -936,7 +1124,7 @@ fn parse_and_validate_svg(
             }
             element_count += 1;
             if element_count > MAX_SVG_ELEMENTS {
-                return Err(OgImageError::SvgTooLarge {
+                return Err(OgImageError::SvgTooManyElements {
                     actual: element_count,
                     max: MAX_SVG_ELEMENTS,
                 });
@@ -1482,6 +1670,32 @@ mod tests {
         let repaired = renderer.render_card_png(&card).await?;
         assert_eq!(renderer.render_count(), 2);
         assert_eq!(repaired.png, rendered.png);
+
+        // Flipping 1 byte inside an IDAT chunk payload (without changing chunk lengths) must be
+        // rejected by BOTH CRC-32 validation and the v3 SHA-256 cache envelope, forcing re-render.
+        let mut flipped = rendered.png.clone();
+        let idat_pos = flipped
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .expect("IDAT chunk present");
+        let payload_idx = idat_pos + 4;
+        flipped[payload_idx] ^= 0xFF;
+        assert!(!is_valid_png_with_dimensions(&flipped, width, height));
+
+        // Even if someone stored a v3 envelope with a forged digest matching the corrupted bytes,
+        // CRC-32 inside `is_valid_png_with_dimensions` rejects it!
+        let forged_digest = hex::encode(Sha256::digest(&flipped));
+        cache::put(
+            &cache_key,
+            format!("{RENDER_CACHE_VERSION}:{forged_digest}:{}", STANDARD.encode(&flipped)),
+            Duration::from_secs(300),
+        )
+        .await?;
+        assert!(renderer.try_read_cache(&cache_key, width, height).await.is_none());
+        let regenerated = renderer.render_card_png(&card).await?;
+        assert_eq!(renderer.render_count(), 3);
+        assert_eq!(regenerated.png, rendered.png);
+
         Ok(())
     }
 }

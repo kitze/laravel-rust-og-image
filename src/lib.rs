@@ -28,8 +28,9 @@ pub use crate::error::OgImageError;
 pub use crate::head::{PageSeo, apply_page_seo, build_head, try_build_head};
 pub use crate::renderer::{OgImageRenderer, RenderedOgImage, compute_png_etag};
 pub use crate::response::{
-    if_none_match_matches, not_modified_response, png_response, png_response_with_cache_control,
-    private_png_response, public_png_response,
+    format_public_cache_control, if_none_match_matches, not_modified_response, png_response,
+    png_response_with_cache_control, private_png_response, public_not_modified_response,
+    public_png_response,
 };
 
 /// Registers [`OgImageConfig`] discovery and a singleton [`OgImageRenderer`] in the container.

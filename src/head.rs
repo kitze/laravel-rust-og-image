@@ -244,7 +244,7 @@ fn build_head_without_json_ld(seo: &PageSeo) -> Head {
     head
 }
 
-fn extract_schema_type(map: &serde_json::Map<String, Value>) -> Option<&str> {
+fn extract_schema_type_lenient(map: &serde_json::Map<String, Value>) -> Option<&str> {
     match map.get("@type") {
         Some(Value::String(s)) => {
             let trimmed = s.trim();
@@ -257,6 +257,62 @@ fn extract_schema_type(map: &serde_json::Map<String, Value>) -> Option<&str> {
         }),
         _ => None,
     }
+}
+
+fn extract_schema_type_strict(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Option<&str>, OgImageError> {
+    match map.get("@type") {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(OgImageError::InvalidInput(
+                    "json_ld `@type` must not be empty".to_owned(),
+                ))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(OgImageError::InvalidInput(
+                    "json_ld `@type` array must not be empty".to_owned(),
+                ));
+            }
+            let mut first = None;
+            for item in arr {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(OgImageError::InvalidInput(
+                        "every entry in json_ld `@type` array must be a non-empty string"
+                            .to_owned(),
+                    ));
+                };
+                if first.is_none() {
+                    first = Some(s);
+                }
+            }
+            Ok(first)
+        }
+        Some(_) => Err(OgImageError::InvalidInput(
+            "json_ld `@type` must be a non-empty string or array of non-empty strings".to_owned(),
+        )),
+    }
+}
+
+fn is_standard_schema_org_context(val: &Value) -> bool {
+    matches!(
+        val.as_str().map(str::trim),
+        Some("https://schema.org" | "https://schema.org/" | "http://schema.org" | "http://schema.org/")
+    )
+}
+
+fn has_non_flattenable_graph_properties(map: &serde_json::Map<String, Value>) -> bool {
+    map.iter().any(|(k, v)| match k.as_str() {
+        "@graph" => false,
+        "@context" => !is_standard_schema_org_context(v),
+        _ => true,
+    })
 }
 
 fn validate_json_depth(value: &Value, depth: usize) -> Result<(), OgImageError> {
@@ -295,7 +351,14 @@ fn attach_json_ld_strict(
 
     match value {
         Value::Object(map) => {
-            if let Some(schema_type) = extract_schema_type(map) {
+            if let Some(schema_type) = extract_schema_type_strict(map)? {
+                if let Some(ctx) = map.get("@context")
+                    && !is_standard_schema_org_context(ctx)
+                {
+                    return Err(OgImageError::InvalidInput(
+                        "json_ld custom `@context` cannot be preserved by laravel::head; only standard schema.org context is supported".to_owned(),
+                    ));
+                }
                 *count += 1;
                 if *count > MAX_JSON_LD_ITEMS {
                     return Err(OgImageError::InvalidInput(format!(
@@ -306,6 +369,11 @@ fn attach_json_ld_strict(
                 head = head.schema(JsonLdObject { schema_type, value });
                 Ok(head)
             } else if let Some(Value::Array(graph)) = map.get("@graph") {
+                if has_non_flattenable_graph_properties(map) {
+                    return Err(OgImageError::InvalidInput(
+                        "json_ld `@graph` container with custom `@context`, `@id`, or graph-level properties cannot be flattened without losing semantics".to_owned(),
+                    ));
+                }
                 for item in graph {
                     head = attach_json_ld_strict(head, item, depth + 1, count)?;
                 }
@@ -341,7 +409,7 @@ fn attach_json_ld_lenient(
 
     match value {
         Value::Object(map) => {
-            if let Some(schema_type) = extract_schema_type(map) {
+            if let Some(schema_type) = extract_schema_type_lenient(map) {
                 if validate_json_depth(value, depth).is_ok() {
                     *count += 1;
                     head = head.schema(JsonLdObject { schema_type, value });
@@ -349,6 +417,11 @@ fn attach_json_ld_lenient(
                     tracing::warn!("Skipping overly nested PageSeo json_ld object");
                 }
             } else if let Some(Value::Array(graph)) = map.get("@graph") {
+                if has_non_flattenable_graph_properties(map) {
+                    tracing::warn!(
+                        "Flattening PageSeo json_ld `@graph` drops unsupported graph-level properties (`@context`/`@id`); use `try_build_head` for strict validation"
+                    );
+                }
                 for item in graph {
                     if *count >= MAX_JSON_LD_ITEMS {
                         break;
